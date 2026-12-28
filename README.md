@@ -1,10 +1,10 @@
-# Codex Dock
+# Codex Pulse
 
 Windows x64 上的 Codex 桌面端会话指标栏。它通过 Windows UI Automation 定位聊天输入框，在底部按钮之间显示一行数据。无需修改 Codex 客户端，也无需 API Key。
 
 ## 使用
 
-下载 Windows x64 发布包，解压后双击 `CodexDock.exe`。程序已通过 Native AOT 编译，无需另装 .NET SDK。当前版本未签名。
+下载 [Windows x64 发布包](https://github.com/AurigaCapella/codex-pulse/releases/latest/download/CodexDock-win-x64.zip)，解压后双击 `CodexDock.exe`。程序已通过 Native AOT 编译，无需另装 .NET SDK。当前版本未签名。
 
 - 左键单击指标栏打开详情。再点一次或移开鼠标即可收起。
 - 右键隐藏指标栏。再次运行同一个 EXE 即可恢复。
@@ -47,3 +47,4 @@ pwsh -NoProfile -File ./source/Build.ps1 -ToolsRoot <工具目录>
 - MSVC 14.44.35207 的 CRT.Headers、CRT.x64.Desktop、CRT.x64.Store、Tools.HostX64.TargetX64 基础组件及英文资源。工具包使用 Visual Studio 17.14 的目录布局。
 
 输出为 `source/CodexDock.exe`。第三方组件声明见 `notices/`。
+
