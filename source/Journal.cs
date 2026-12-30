@@ -19,6 +19,16 @@ record Usage(long? Input,long? Cached,long? Output,long? Reason,long? Total,long
   return u.Input<0||u.Cached<0||u.Output<0||u.Reason<0||u.Total<0||u.Write<0?null:u;
  }
 }
+// Both readers decode the same wire fields. Never add the nested snapshots.
+readonly record struct Counters(Usage Last,Usage Thread,string Id,string Model) {
+ public static Counters Parse(J p,bool direct){
+  var info=p.Get("info");
+  var raw=direct?p.Get("usage"):info.Get("last_token_usage");
+  return new(Usage.Parse(raw),Usage.Parse(direct?p.Get("thread_token_usage"):info.Get("total_token_usage")),
+   p.Str("response_id")??raw.Str("response_id")??info.Str("response_id"),
+   p.Str("response_model")??raw.Str("response_model")??info.Str("response_model")??p.Str("model")??info.Str("model"));
+ }
+}
 sealed class Turn {
  public string Id,Model,State="running";
  public Usage Baseline,Direct,Sample;
@@ -77,15 +87,15 @@ sealed class Journal {
   if(kind=="turn_context"){model=p.Str("model")??model;if(t!=null)t.Model=model;return;}
   if(kind=="token_usage_record"){
    if(t==null)return;
-   var last=Usage.Parse(p.Get("usage"));
-   var rid=p.Str("response_id");
+   var record=Counters.Parse(p,true);var last=record.Last;
+   var rid=record.Id;
    if(last!=null&&(string.IsNullOrEmpty(rid)||t.Ids.Add(rid))){
     t.Requests++; t.Last=Time()??t.Last;
-    var response=p.Str("response_model")??p.Get("usage").Str("response_model");
+    var response=record.Model;
     if(!string.IsNullOrEmpty(response))t.Models.Add(response);
    }
    t.Direct=Usage.Parse(p.Get("turn_token_usage"))??t.Direct;
-   sum=Usage.Parse(p.Get("thread_token_usage"))??sum;
+   sum=record.Thread??sum;
    context=(last?.Input+last?.Output)??context;
    return;
   }
@@ -97,7 +107,7 @@ sealed class Journal {
     if(t!=null){t.State=p.Str("type")=="turn_aborted"?"interrupted":"complete";t.TTFT=p.Num("time_to_first_token_ms");t.Duration=p.Num("duration_ms");}break;
    case "token_count":
     var info=p.Get("info");limit=info.Num("model_context_window")??limit;
-    var total=Usage.Parse(info.Get("total_token_usage"));var last=Usage.Parse(info.Get("last_token_usage"));
+    var sample=Counters.Parse(p,false);var total=sample.Thread;var last=sample.Last;
     if(last==null||total==null)break;
     context=last.Input+last.Output+(info.Get("last_usage_includes_reasoning").ValueKind==JsonValueKind.False?last.Reason??0:0)??context;
     if(previous==total)break;

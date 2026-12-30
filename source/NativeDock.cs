@@ -5,7 +5,7 @@ using System.IO;
 
 static unsafe class NativeDock {
  [DllImport("DockNative",EntryPoint="RunPanel")]
- static extern int RunPanel(delegate* unmanaged<char*,int,char*,int,int> lookup);
+ static extern int RunPanel(delegate* unmanaged<char*,int,char*,int,int> lookup,int showDashboard);
  static Dictionary<string,string> titles;
  static long refresh,retry;
  static string ShortTokens(long? value){
@@ -23,6 +23,8 @@ static unsafe class NativeDock {
  [UnmanagedCallersOnly]
  static int Lookup(char* name,int mode,char* buffer,int capacity){
   try{
+   if(mode==-2){HistoryDock.Start();return 1;}
+   if(mode==-3){Dashboard.Open();return 1;}
    if(mode<0){Store.Clear();titles=null;return 0;}
    string title=new(name);
    var now=Environment.TickCount64;
@@ -32,7 +34,7 @@ static unsafe class NativeDock {
    if(!titles.TryGetValue(title,out string file)||file==null)return 0;
    var s=Store.Read(file,mode>0);
    var c=Rate(s.Context,s.Limit);var hit=Rate(s.Sum?.Cached,s.Sum?.Input);var v=Speed(s.Output,s.Window);
-   string[] text=new string[19];
+   string[] text=new string[22];
    text[0]=c.HasValue?$"{c:0}%":"—";text[1]=hit.HasValue?$"{hit:0}%":"—";
    text[2]=v.HasValue?$"{v:0.#} TPS":"—";text[3]=Seconds(s.Delay);
    text[4]=c>=80?"1":"0";
@@ -40,6 +42,7 @@ static unsafe class NativeDock {
    text[17]=ShortTokens(all);
    if(mode>0){
     text[18]=Number(all);
+    HistoryDock.Fill(text);
     var u=s.Used;var rate=Rate(u?.Cached,u?.Input);
     text[5]=s.Model??"最近一轮";
     text[6]=s.State switch{"running"=>"生成中","complete"=>"已完成","interrupted"=>"已中断",_=>"暂无记录"};
@@ -70,7 +73,7 @@ static unsafe class NativeDock {
    }
    return 1;
   }
-  return RunPanel(&Lookup);
+  return RunPanel(&Lookup,Array.IndexOf(args,"--dashboard")>=0?1:0);
  }
 }
 

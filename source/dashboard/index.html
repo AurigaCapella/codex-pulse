@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self'; worker-src 'self'; object-src 'none'; form-action 'none'; base-uri 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:">
+<meta name="description" content="自动读取本地 Codex 日志，在浏览器内按时间和模型统计 Token 用量。">
+<title>Codex Taffrail · Token 用量</title>
+<link rel="icon" href="logo.svg">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.mjs"></script>
+</head>
+<body>
+<header><div class="wrap nav"><div class="brand"><img src="logo.svg" width="34" height="34" alt="">Codex Taffrail</div>
+<div class="actions"><button class="plain" id="about"><i data-icon="help"></i>使用说明</button><span class="sep"></span><button class="plain" id="downloads"><i data-icon="download"></i>扫描详情</button></div></div></header>
+<main class="wrap">
+<div class="heading"><div><div class="title"><h1>Token 用量</h1><button id="badge" class="badge">本地扫描</button></div>
+<p id="description">正在查找 Codex 会话…</p></div>
+<div class="actions"><button id="clear" hidden>清空</button><button class="primary" id="choose"><i data-icon="folder"></i>立即刷新</button></div></div>
+<div class="filter"><div id="presets" class="seg" aria-label="统计范围"><button data-mode="last24h">过去 24 小时</button><button data-mode="last7d" aria-pressed="true">最近七天</button><button data-mode="date">指定日期</button><button data-mode="range">自定义区间</button></div>
+<label class="tz"><i data-icon="globe"></i><select aria-label="统计时区" id="zone"></select><i data-icon="chevron"></i></label></div>
+<section class="metrics" id="metrics" aria-label="用量概览"></section>
+<section class="plots">
+<article class="panel linepanel"><div class="panelhead"><h2>用量趋势</h2><label class="pick"><select id="metric" aria-label="趋势指标"><option value="4">总 Token</option><option value="0">输入</option><option value="2">输出</option><option value="1">缓存读取</option><option value="5">缓存写入</option><option value="3">推理</option></select><i data-icon="chevron"></i></label></div>
+<div class="plot" id="chart" aria-label="用量趋势图"></div></article>
+<article class="panel share"><div class="panelhead"><h2>模型占比</h2><span class="meta">按总用量</span></div><div id="share"></div></article>
+</section>
+<section class="panel tablepanel">
+<div class="panelhead"><h2>用量明细</h2><div class="actions"><div class="seg small" id="tabs"><button data-group="models" aria-pressed="true">按模型</button><button data-group="days">按日期</button></div><button id="export" aria-label="导出 JSON" title="导出 JSON"><i data-icon="download"></i><span>导出 JSON</span></button></div></div>
+<div class="scroll"><table><thead><tr><th id="category">模型</th><th>输入</th><th>缓存读取</th><th>缓存写入</th><th>输出</th><th>推理</th><th>总 Token</th></tr></thead><tbody id="body"></tbody><tfoot id="foot"></tfoot></table></div>
+<div id="note" hidden></div>
+</section>
+<footer><span><i data-icon="shield"></i>日志仅在本机解析，每 30 秒扫描一次</span><span>本地统计不代表官方订阅额度</span></footer>
+</main>
+<dialog id="modal" aria-labelledby="dialogTitle">
+<div class="panelhead"><h2 id="dialogTitle"></h2><button aria-label="关闭" id="close" class="plain"><i data-icon="close"></i></button></div>
+<div id="popup"></div>
+</dialog>
+</body></html>
