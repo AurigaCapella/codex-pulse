@@ -182,11 +182,17 @@ $('downloads').onclick=$('badge').onclick=()=>{
  dialog('本地扫描结果',`<p>读取 ${d.files} 个文件，去重 ${d.duplicates} 条记录。</p><p>读取或解析异常 ${d.errors} 条，未写完的尾行 ${d.partial} 条，计数重置 ${d.resets} 次，无法完整归属的基线或间隔 ${d.baselines} 处。</p><p class="hint">诊断覆盖全部本地日志。遇到异常或缺少历史记录时，结果可能不完整。</p>`)
 }
 let busy=false,timer,requested=0
+document.addEventListener('visibilitychange',()=>{if(document.hidden)clearTimeout(timer);else update()})
 async function update(force=false){
  if(busy)return
  busy=true
  clearTimeout(timer)
  try{
+  if(!force&&document.hidden)return
+  if(!force&&data.updated){
+   const version=await (await fetch('version',{cache:'no-store'})).json()
+   if(version===data.updated)return
+  }
   if(force)requested=Date.now()
   const response=await fetch(force?'refresh':'stats',{cache:'no-store'})
   const result=await response.json()
@@ -202,7 +208,7 @@ async function update(force=false){
   $('choose').textContent='重试'
  }finally{
   busy=false
-  timer=setTimeout(update,requested||!data.updated?1200:5000)
+  if(!document.hidden)timer=setTimeout(update,requested||!data.updated?1200:5000)
  }
 }
 $('choose').onclick=()=>update(true)

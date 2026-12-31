@@ -105,6 +105,7 @@ def files(home, diag):
 def read_file(path, diag):
     match = UUID.search(path.stem)
     sid = match[1].lower() if match else path.name
+    identified = inherited = False
     result, models = [], {}
     current = model = ""
     with path.open("rb") as f:
@@ -123,7 +124,10 @@ def read_file(path, diag):
                 kind, p = r.get("type"), obj(r.get("payload"))
                 typ = p.get("type")
                 if kind == "session_meta":
-                    sid = string(p.get("id"), p.get("thread_id"), sid)
+                    identity = string(p.get("id"), p.get("thread_id"))
+                    if not identified and identity:
+                        sid, identified = identity, True
+                        inherited = bool(string(p.get("parent_thread_id"), p.get("forked_from_id")))
                     model = string(p.get("model"), model)
                     continue
                 turn = string(p.get("turn_id"), current)
@@ -134,11 +138,17 @@ def read_file(path, diag):
                     continue
                 if kind == "event_msg" and typ in ("turn_started", "task_started"):
                     current = turn
+                    inherited = False
                     continue
                 if kind == "event_msg" and typ == "thread_settings_applied":
                     model = string(obj(p.get("thread_settings")).get("model"), model)
                     continue
                 direct = kind == "token_usage_record"
+                if inherited:
+                    if direct and p.get("thread_id") == sid:
+                        inherited = False
+                    else:
+                        continue
                 if not direct and not (kind == "event_msg" and typ == "token_count"):
                     continue
                 info = obj(p.get("info"))
@@ -177,6 +187,7 @@ def reconcile(rows, diag):
     # A counter can reach the same value again after a reset. Only collapse
     # adjacent equal checkpoints, not equal numbers across the whole session.
     runs, anchored, by_id, paired = {}, set(), {}, set()
+    exact = defaultdict(deque)
     waiting = defaultdict(deque)
     run, previous = 0, None
     for i, e in enumerate(events):
@@ -190,6 +201,8 @@ def reconcile(rows, diag):
                 by_id[e.rid] = i
             if e.total:
                 anchored.add(run)
+            if e.turn and e.last[0] is not None and e.last[2] is not None:
+                exact[e.turn, e.last].append(i)
             key = (e.turn, e.last[0], e.last[2], e.last[4])
             waiting[key].append(i)
     samples = set()
@@ -201,6 +214,12 @@ def reconcile(rows, diag):
             duplicate = runs[i] in anchored or runs[i] in samples
             samples.add(runs[i])
         j = by_id.get(e.rid)
+        if j is None and not e.rid and e.last:
+            matches = exact.get((e.turn, e.last))
+            while matches and matches[0] in paired:
+                matches.popleft()
+            if matches:
+                j = matches.popleft()
         if j is None and not duplicate and e.last:
             q = waiting[e.turn, e.last[0], e.last[2], e.last[4]]
             while q and (q[0] in paired or (e.at-events[q[0]].at).total_seconds() > 5):
@@ -260,6 +279,9 @@ def reconcile(rows, diag):
             if inc is None:
                 diag["errors"] += 1
                 continue
+        if e.last and inc[4] > e.last[4]:
+            diag["baselines"] += 1
+            inc = e.last
         if inc[4]:
             yield e, inc
 

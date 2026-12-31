@@ -37,7 +37,91 @@ public static class PulseHistory {
  static readonly CultureInfo Inv=CultureInfo.InvariantCulture;
  static readonly Usage Zero=new(0,0,0,0,0,0);
  internal sealed record Entry(DateTimeOffset At,string Turn,string Model,bool Direct,string Id,Usage Last,Usage Total);
- internal sealed record Part(long Length,DateTime Stamp,string Session,List<Entry> Events,int Errors,int Partial);
+ // Encode only normalized usage events. No messages or raw log fragments survive a scan.
+ // Private temporary spool, shared by the history reader only. Windows deletes it
+ // even on abnormal exit. Packets contain counters and identifiers, never prompts.
+ internal sealed class Spool:IDisposable {
+  FileStream file;
+  static FileStream Open()=>new(Path.Combine(Path.GetTempPath(),Path.GetRandomFileName()),
+   FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None,8192,FileOptions.DeleteOnClose|FileOptions.RandomAccess);
+  public sealed class Block {
+   internal long Offset;
+   internal int Length;
+   internal byte[] Memory;
+   internal Spool Owner;
+   public byte[] Bytes(){
+    if(Memory!=null)return Memory;
+    var data=new byte[Length];Owner.file.Position=Offset;Owner.file.ReadExactly(data);return data;
+   }
+  }
+  public Block Save(byte[] data){
+   if(data.Length==0)return new Block{Memory=data};
+   file??=Open();
+   long offset=file.Length;file.Position=offset;file.Write(data);
+   return new Block{Owner=this,Offset=offset,Length=data.Length};
+  }
+  public void Compact(IEnumerable<Part> live){
+   if(file==null||file.Length<8*1024*1024)return;
+   if(file.Length<2*live.Sum(x=>(long)x.Events.Length))return;
+   var next=Open();
+   try{
+    var moved=new List<(Block,long)>();
+    foreach(var part in live){
+     var b=part.Events;if(b.Memory!=null)continue;
+     var bytes=b.Bytes();moved.Add((b,next.Position));next.Write(bytes);
+    }
+    next.Flush();
+    foreach(var (b,pos) in moved)b.Offset=pos;
+   }catch{next.Dispose();throw;}
+   file.Dispose();file=next;
+  }
+  public void Dispose(){file?.Dispose();file=null;}
+ }
+ internal sealed record Part(long Length,DateTime Stamp,DateTime Created,string Session,bool HasIdentity,bool Inherited,Spool.Block Events,
+    int Errors,int Partial,long Offset,byte[] Guard,string Current,string Model);
+ static byte[] Pack(List<Entry> rows,Dictionary<string,string> models){
+  if(rows.Count==0&&models.Count==0)return Array.Empty<byte>();
+  using var data=new MemoryStream();
+  using(var w=new BinaryWriter(new System.IO.Compression.DeflateStream(data,System.IO.Compression.CompressionLevel.Optimal,true))){
+   w.Write(models.Count);
+   foreach(var (key,val) in models){w.Write(key);w.Write(val);}
+   w.Write(rows.Count);
+   void Number(long? x)=>w.Write7BitEncodedInt64(x.HasValue?x.Value+1:0);
+   void WriteUsage(Usage u){
+    w.Write(u!=null);if(u==null)return;
+    Number(u.Input);Number(u.Cached);Number(u.Output);Number(u.Reason);Number(u.Total);Number(u.Write);
+   }
+   foreach(var e in rows){
+    w.Write(e.At.UtcTicks);w.Write(e.Turn);w.Write(e.Model);w.Write(e.Direct);w.Write(e.Id);WriteUsage(e.Last);WriteUsage(e.Total);
+   }
+  }
+  return data.ToArray();
+ }
+ static List<Entry> Unpack(byte[] bytes,Dictionary<string,string> models=null){
+  if(bytes.Length==0)return new();
+  using var r=new BinaryReader(new System.IO.Compression.DeflateStream(new MemoryStream(bytes),System.IO.Compression.CompressionMode.Decompress));
+  for(int n=r.ReadInt32();n>0;n--){
+   var key=r.ReadString();var value=r.ReadString();
+   if(models!=null)models[key]=value;
+  }
+  int count=r.ReadInt32();
+  var rows=new List<Entry>(count);
+  long? Number(){long n=r.Read7BitEncodedInt64();return n==0?null:n-1;}
+  Usage ReadUsage()=>r.ReadBoolean()?new Usage(Number(),Number(),Number(),Number(),Number(),Number()):null;
+  for(int i=0;i<count;i++)rows.Add(new(new DateTimeOffset(r.ReadInt64(),TimeSpan.Zero),r.ReadString(),r.ReadString(),r.ReadBoolean(),r.ReadString(),ReadUsage(),ReadUsage()));
+  return rows;
+ }
+ // Most of a large rollout is tool output. Check the outer type before buffering the line.
+ static bool SkipLine(ReadOnlySpan<byte> bytes){
+  var head=bytes[..Math.Min(bytes.Length,512)];
+  int at=head.IndexOf("\"type\":\""u8);
+  if(at<0)return false;
+  var s=head[at..];
+  return s.StartsWith("\"type\":\"response_item\""u8)||s.StartsWith("\"type\":\"compacted\""u8)||
+    s.StartsWith("\"type\":\"world_state\""u8)||s.StartsWith("\"type\":\"event_msg\",\"payload\":{\"type\":\"item_"u8)||
+    s.StartsWith("\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\""u8)||
+    s.StartsWith("\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\""u8);
+ }
  static Usage Plus(Usage a,Usage b){
   checked {return new(a.Input+b.Input,a.Cached+b.Cached,a.Output+b.Output,
                       a.Reason+b.Reason,a.Total+b.Total,a.Write+b.Write);}
@@ -63,25 +147,34 @@ public static class PulseHistory {
   foreach(var key in Keys)if(obj.Get(key).ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined)&&obj.Num(key)==null)
    throw new FormatException("Invalid counter");
  }
- static Part Read(FileInfo f,byte[] buffer){
+ static Part Read(FileInfo f,byte[] buffer,Part old,Spool spool){
   long size=f.Length;var stamp=f.LastWriteTimeUtc;
   string stem=Path.GetFileNameWithoutExtension(f.Name);
   string sid=stem.Length>=36 && Guid.TryParseExact(stem[^36..],"D",out var guid)
    ?guid.ToString():f.Name;
   var entries=new List<Entry>();var models=new Dictionary<string,string>();
-  string current="",model="";int errors=0;
+  string current="",model="";int errors=0;bool identified=false,inherited=false;
   void Accept(ReadOnlyMemory<byte> line){
    try{
     using var doc=JsonDocument.Parse(line,new JsonDocumentOptions{MaxDepth=256});
     var r=doc.RootElement;var p=r.Get("payload");var kind=r.Str("type");var type=p.Str("type");
     if(kind=="session_meta"){
-     sid=First(p.Str("id"),p.Str("thread_id"),sid);model=First(p.Str("model"),model);return;
+     if(!identified){
+      var identity=First(p.Str("id"),p.Str("thread_id"));
+      if(identity.Length!=0){sid=identity;identified=true;inherited=First(p.Str("parent_thread_id"),p.Str("forked_from_id"))!="";}
+     }
+     model=First(p.Str("model"),model);return;
     }
     var turn=First(p.Str("turn_id"),current);
     if(kind=="turn_context"){current=turn;model=First(p.Str("model"),model);models[turn]=model;return;}
-    if(kind=="event_msg"&&(type=="task_started"||type=="turn_started")){current=turn;return;}
+    if(kind=="event_msg"&&(type=="task_started"||type=="turn_started")){current=turn;inherited=false;return;}
     if(kind=="event_msg"&&type=="thread_settings_applied"){model=First(p.Get("thread_settings").Str("model"),model);return;}
     bool direct=kind=="token_usage_record";
+    // Child rollouts can open with copied checkpoints for another turn.
+    if(inherited){
+     if(direct&&p.Str("thread_id")==sid)inherited=false;
+     else return;
+    }
     var info=p.Get("info");
     if(!direct&&(kind!="event_msg"||type!="token_count"||info.ValueKind!=JsonValueKind.Object))return;
     Validate(direct?p.Get("usage"):info.Get("last_token_usage"));
@@ -94,26 +187,45 @@ public static class PulseHistory {
     entries.Add(new(Instant(r.Str("timestamp")),turn,Label(name),direct,First(counters.Id),last,total));
    }catch(Exception e) when(e is JsonException or FormatException or OverflowException or InvalidOperationException){errors++;}
   }
-  // Bound each read to the observed file size. A torn tail is retried on growth.
+  // Re-read a small boundary sample to detect replacement or truncate-and-regrow.
   using var stream=f.Open(FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);
+  long offset=0;
+  if(old!=null&&size>old.Length&&old.Created==f.CreationTimeUtc&&stamp>=old.Stamp){
+   stream.Position=old.Offset-old.Guard.Length;
+   stream.ReadExactly(buffer.AsSpan(0,old.Guard.Length));
+   if(buffer.AsSpan(0,old.Guard.Length).SequenceEqual(old.Guard)){
+    offset=old.Offset;sid=old.Session;identified=old.HasIdentity;inherited=old.Inherited;current=old.Current;model=old.Model;
+    errors=old.Errors;entries=Unpack(old.Events.Bytes(),models);
+   }
+  }
+  stream.Position=offset;
   using var tail=new MemoryStream();
-  long remaining=size;
+  long remaining=size-offset;bool skip=false;long complete=offset;
   while(remaining>0){
    int n=stream.Read(buffer,0,(int)Math.Min(remaining,buffer.Length));
-   if(n==0){errors++;break;}
+   if(n==0)throw new EndOfStreamException();
    remaining-=n;
    for(int i=0;i<n;){
     int j=Array.IndexOf(buffer,(byte)10,i,n-i);
-    if(j<0){tail.Write(buffer,i,n-i);break;}
-    if(tail.Length==0)Accept(buffer.AsMemory(i,j-i));
-    else{
-     tail.Write(buffer,i,j-i);
-     Accept(tail.GetBuffer().AsMemory(0,(int)tail.Length));tail.SetLength(0);
+    int len=(j<0?n:j)-i;
+    if(!skip){
+     ReadOnlyMemory<byte> bytes=buffer.AsMemory(i,len);
+     if(tail.Length!=0||j<0){
+      tail.Write(buffer,i,len);
+      bytes=tail.GetBuffer().AsMemory(0,(int)tail.Length);
+     }
+     skip=SkipLine(bytes.Span);
+     if(j>=0&&!skip)Accept(bytes);
     }
-    i=j+1;
+    if(j<0)break;
+    i=j+1;complete=size-remaining-n+i;tail.SetLength(0);skip=false;
    }
   }
-  return new(size,stamp,sid,entries,errors,tail.Length>0?1:0);
+  byte[] guard=new byte[(int)Math.Min(complete,128)];
+  stream.Position=complete-guard.Length;stream.ReadExactly(guard);
+  var data=Pack(entries,models);
+  var block=spool?.Save(data)??new Spool.Block{Memory=data};
+  return new(size,stamp,f.CreationTimeUtc,sid,identified,inherited,block,errors,complete<size?1:0,complete,guard,current,model);
  }
  static IEnumerable<(Entry E,Usage U)> Reconcile(List<Entry> rows,Dictionary<string,int> d){
   var seen=new HashSet<Entry>();var ids=new HashSet<string>();var events=new List<Entry>();
@@ -125,6 +237,7 @@ public static class PulseHistory {
   // Equal cumulative values in different runs can be legitimate after reset.
   var runs=new int[events.Count];var anchored=new HashSet<int>();var paired=new HashSet<int>();
   var byId=new Dictionary<string,int>();
+  var exact=new Dictionary<(string,Usage),Queue<int>>();
   var waiting=new Dictionary<(string,long?,long?,long?),Queue<int>>();
   int run=0;long? previous=null;
   for(int i=0;i<events.Count;i++){
@@ -136,6 +249,10 @@ public static class PulseHistory {
    if(!e.Direct||e.Last==null)continue;
    if(e.Id!="")byId[e.Id]=i;
    if(e.Total!=null)anchored.Add(run);
+   if(e.Turn!=""&&e.Last.Input!=null&&e.Last.Output!=null){
+    if(!exact.TryGetValue((e.Turn,e.Last),out var list))exact[(e.Turn,e.Last)]=list=new();
+    list.Enqueue(i);
+   }
    var key=(e.Turn,e.Last.Input,e.Last.Output,e.Last.Total);
    if(!waiting.TryGetValue(key,out var q))waiting[key]=q=new Queue<int>();
    q.Enqueue(i);
@@ -145,6 +262,12 @@ public static class PulseHistory {
    var e=events[i];if(e.Direct)continue;
    bool dup=e.Total!=null&&(anchored.Contains(runs[i])||!samples.Add(runs[i]));
    int j=byId.GetValueOrDefault(e.Id,-1);
+   // A delayed snapshot can have a different cumulative baseline. Pair full
+   // usage tuples one-to-one within the same turn, even beyond five seconds.
+   if(j<0&&e.Id==""&&e.Last!=null&&exact.TryGetValue((e.Turn,e.Last),out var matches)){
+    while(matches.Count>0&&paired.Contains(matches.Peek()))matches.Dequeue();
+    if(matches.Count>0)j=matches.Dequeue();
+   }
    if(j<0&&!dup&&e.Last!=null&&waiting.TryGetValue((e.Turn,e.Last.Input,e.Last.Output,e.Last.Total),out var q)){
     while(q.Count>0&&(paired.Contains(q.Peek())||(e.At-events[q.Peek()].At).TotalSeconds>5))q.Dequeue();
     if(q.Count>0){
@@ -188,13 +311,15 @@ public static class PulseHistory {
     inc=inc.Delta(covered);
     if(inc==null){d["errors"]++;continue;}
    }
+   // An unexplained cumulative jump cannot be attributed to a single request.
+   if(e.Last!=null&&inc.Total>e.Last.Total){d["baselines"]++;inc=e.Last;}
    if(inc.Total>0)yield return (e,inc);
   }
  }
 
- internal static List<(Entry E,Usage U)> Scan(string home,Dictionary<string,Part> cache,out Dictionary<string,int> diagnostics){
+ internal static List<(Entry E,Usage U)> Scan(string home,Dictionary<string,Part> cache,out Dictionary<string,int> diagnostics,TotalsIndex totals=null){
   var d=diagnostics=new Dictionary<string,int>{{"files",0},{"errors",0},{"partial",0},{"duplicates",0},{"resets",0},{"baselines",0}};
-  var groups=new Dictionary<string,List<Entry>>();var buffer=new byte[65536];
+  var groups=new Dictionary<string,List<Part>>();var buffer=new byte[65536];
   var stale=cache==null?null:new HashSet<string>(cache.Keys);
   bool found=false;
   foreach(string folder in new[]{"sessions","archived_sessions"}){
@@ -211,12 +336,13 @@ public static class PulseHistory {
       try{
        if(f.Attributes.HasFlag(FileAttributes.ReparsePoint))continue;
        var key=f.FullName;stale?.Remove(key);
-       if(cache==null||!cache.TryGetValue(key,out var part)||part.Length!=f.Length||part.Stamp!=f.LastWriteTimeUtc){
-        part=Read(f,buffer);if(cache!=null)cache[key]=part;
+       Part part=cache?.GetValueOrDefault(key);
+       if(part==null||part.Length!=f.Length||part.Stamp!=f.LastWriteTimeUtc||part.Created!=f.CreationTimeUtc){
+        part=Read(f,buffer,part,totals?.Storage);if(cache!=null)cache[key]=part;
        }
        d["files"]++;d["errors"]+=part.Errors;d["partial"]+=part.Partial;
-       if(!groups.TryGetValue(part.Session,out var rows))groups[part.Session]=rows=new List<Entry>();
-       rows.AddRange(part.Events);
+       if(!groups.TryGetValue(part.Session,out var rows))groups[part.Session]=rows=new List<Part>();
+       rows.Add(part);
       }catch(Exception e) when(e is IOException or UnauthorizedAccessException){d["errors"]++;}
      }
     }catch(Exception e) when(e is IOException or UnauthorizedAccessException){d["errors"]++;}
@@ -224,12 +350,65 @@ public static class PulseHistory {
   }
   if(stale!=null)foreach(var key in stale)cache.Remove(key);
   if(!found)throw new DirectoryNotFoundException("No sessions or archived_sessions directory");
+  if(totals!=null){totals.Storage.Compact(cache.Values);totals.Update(groups,d);return null;}
   var ids=new HashSet<string>();var result=new List<(Entry E,Usage U)>();
-  foreach(var pair in groups.Values.SelectMany(rows=>Reconcile(rows,d)).OrderBy(x=>x.E.At)){
+  foreach(var pair in groups.Values.SelectMany(parts=>Reconcile(parts.SelectMany(p=>Unpack(p.Events.Bytes())).ToList(),d)).OrderBy(x=>x.E.At)){
    if(pair.E.Id!=""&&!ids.Add(pair.E.Id)){d["duplicates"]++;continue;}
    result.Add(pair);
   }
   return result;
+ }
+ internal sealed class TotalsIndex {
+  // The dock only needs timestamps, amounts and response identity. Keep full rows compressed.
+  readonly record struct Point(long Ticks,long Amount,Guid Id);
+  // Fixed-size fingerprints only for the rolling totals. Full IDs stay in the compressed events.
+  static Guid Key(string id){
+   if(id.Length==0)return Guid.Empty;
+   Span<byte> hash=stackalloc byte[32];
+   System.Security.Cryptography.SHA256.HashData(System.Runtime.InteropServices.MemoryMarshal.AsBytes(id.AsSpan()),hash);
+   return new Guid(hash[..16]);
+  }
+  sealed record Series(Part[] Parts,Point[] Points,int Errors,int Resets,int Baselines,int Duplicates);
+  internal readonly Spool Storage=new();
+  readonly Dictionary<string,Series> sessions=new();
+  (long Ticks,long Amount)[] recent=Array.Empty<(long,long)>();
+  int duplicateIds;
+  public long Day,Week;
+  public void Clear(){Storage.Dispose();sessions.Clear();recent=Array.Empty<(long,long)>();duplicateIds=0;}
+  public void Update(Dictionary<string,List<Part>> groups,Dictionary<string,int> d){
+   bool changed=false;
+   foreach(var k in sessions.Keys.Where(k=>!groups.ContainsKey(k)).ToArray()){sessions.Remove(k);changed=true;}
+   foreach(var (sid,parts) in groups){
+    if(!sessions.TryGetValue(sid,out var series)||!series.Parts.SequenceEqual(parts)){
+     var counts=new Dictionary<string,int>{{"errors",0},{"duplicates",0},{"resets",0},{"baselines",0}};
+     var events=parts.SelectMany(p=>Unpack(p.Events.Bytes())).ToList();
+     var points=Reconcile(events,counts).Select(x=>new Point(x.E.At.UtcTicks,x.U.Total.Value,Key(x.E.Id))).ToArray();
+     sessions[sid]=series=new(parts.ToArray(),points,counts["errors"],counts["resets"],counts["baselines"],counts["duplicates"]);
+     changed=true;
+    }
+    d["errors"]+=series.Errors;d["duplicates"]+=series.Duplicates;d["resets"]+=series.Resets;d["baselines"]+=series.Baselines;
+   }
+   if(changed){
+    duplicateIds=0;
+    var seen=new HashSet<Guid>();
+    var cutoff=DateTime.UtcNow.AddDays(-9).Ticks;
+    var keep=new List<(long,long)>();
+    foreach(var point in groups.Keys.SelectMany(key=>sessions[key].Points).OrderBy(pt=>pt.Ticks)){
+     if(point.Id!=Guid.Empty&&!seen.Add(point.Id)){duplicateIds++;continue;}
+     if(point.Ticks>=cutoff)keep.Add((point.Ticks,point.Amount));
+    }
+    recent=keep.ToArray();
+   }
+   d["duplicates"]+=duplicateIds;
+   var now=DateTime.UtcNow;
+   long lower=now.AddHours(-24).Ticks,first=now.ToLocalTime().Date.AddDays(-6).ToUniversalTime().Ticks;
+   Day=Week=0;
+   checked{foreach(var (time,n) in recent){
+    if(time>=now.Ticks)break;
+    if(time>=lower)Day+=n;
+    if(time>=first)Week+=n;
+   }}
+  }
  }
  static TimeZoneInfo Zone(string name){
   if(name=="local")return TimeZoneInfo.Local;

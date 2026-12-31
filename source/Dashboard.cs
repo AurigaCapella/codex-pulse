@@ -59,7 +59,9 @@ static class Dashboard {
    string path=parts[1][prefix.Length..];
    if(path=="")path="index.html";
    byte[] body;string mime;
-   if(path is "stats" or "refresh"){
+   if(path=="version"){
+    body=HistoryDock.Version();mime="application/json";
+   }else if(path is "stats" or "refresh"){
     if(path=="refresh")HistoryDock.Request();
     body=HistoryDock.Snapshot;mime="application/json";
    }else{
@@ -68,6 +70,7 @@ static class Dashboard {
     mime=path switch{"index.html"=>"text/html","style.css"=>"text/css","logo.svg"=>"image/svg+xml",_=>"text/javascript"};
    }
    var head=Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: {mime}; charset=utf-8\r\nContent-Length: {body.Length}\r\n"+
+    (body.Length>2&&body[0]==31&&body[1]==139?"Content-Encoding: gzip\r\n":"")+
     "Cache-Control: no-store\r\nConnection: close\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n"+
     "Cross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: frame-ancestors 'none'\r\n\r\n");
    await stream.WriteAsync(head.AsMemory(),token);
@@ -78,17 +81,22 @@ static class Dashboard {
  // Explicit JSON fields keep Native AOT independent of reflection metadata.
  internal static byte[] Encode(List<(PulseHistory.Entry E,Usage U)> rows,Dictionary<string,int> d,DateTimeOffset now){
   using var stream=new MemoryStream();
-  using var w=new Utf8JsonWriter(stream);
+  using(var gz=new System.IO.Compression.GZipStream(stream,System.IO.Compression.CompressionLevel.Fastest,true)){
+  using var w=new Utf8JsonWriter(gz);
   w.WriteStartObject();w.WriteNumber("updated",now.ToUnixTimeMilliseconds());
   w.WriteStartObject("d");foreach(var kv in d)w.WriteNumber(kv.Key,kv.Value);w.WriteEndObject();
   w.WriteStartArray("charges");
   void Value(long? n){if(n.HasValue)w.WriteNumberValue(n.Value);else w.WriteNullValue();}
+  int count=0;
   foreach(var (e,u) in rows){
+   if(++count%512==0)w.Flush();
    w.WriteStartObject();w.WriteNumber("at",e.At.ToUnixTimeMilliseconds());w.WriteString("name",e.Model);
    w.WriteStartArray("u");
    Value(u.Input);Value(u.Cached);Value(u.Output);Value(u.Reason);Value(u.Total);Value(u.Write);
    w.WriteEndArray();w.WriteEndObject();
   }
-  w.WriteEndArray();w.WriteEndObject();w.Flush();return stream.ToArray();
+  w.WriteEndArray();w.WriteEndObject();w.Flush();
+  }
+  return stream.ToArray();
  }
 }

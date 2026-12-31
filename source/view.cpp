@@ -24,7 +24,7 @@ struct View{RECT area{};Values values;HWND app{};bool show=false,detail=false;};
 static HWND dock,card;
 static HANDLE workEvent;
 static Lookup fetch;
-static std::atomic_bool expanded=false,paused=false,quit=false;
+static std::atomic_bool expanded=false,paused=false,quit=false,reconnect=false;
 static View live;
 static Clock leaveAt;
 static HANDLE single;
@@ -136,6 +136,7 @@ static void openDashboard(){
 static LRESULT CALLBACK proc(HWND win,UINT msg,WPARAM wp,LPARAM lp){
  switch(msg){
  case WM_MOUSEACTIVATE:return MA_NOACTIVATE;
+ case WM_LBUTTONDBLCLK:if(win==dock)openDashboard();return 0;
  case WM_LBUTTONDOWN:
   if(win==card){
    RECT r{};GetClientRect(card,&r);
@@ -145,7 +146,7 @@ static LRESULT CALLBACK proc(HWND win,UINT msg,WPARAM wp,LPARAM lp){
    if(expanded)fold();else{expanded=true;SetTimer(dock,2,70,nullptr);SetEvent(workEvent);}
   }return 0;
  case WM_RBUTTONDOWN:paused=true;hide();SetEvent(workEvent);return 0;
- case Resume:if(wp)openDashboard();paused=false;SetEvent(workEvent);return 0;
+ case Resume:if(wp){openDashboard();return 0;}paused=false;reconnect=true;SetEvent(workEvent);return 0;
  case WM_TIMER:{
   POINT p;GetCursorPos(&p);RECT r;GetWindowRect(card,&r);
   if(PtInRect(&live.area,p)||(IsWindowVisible(card)&&PtInRect(&r,p)))leaveAt=0;
@@ -266,6 +267,7 @@ static void sendView(const View& v){
 static void monitor(){
  Reader reader;if(!reader.init())return;
  HWND app=nullptr;
+ DWORD ownerPid=0;
  Clock nextPlace=0,nextTitle=0,expires=0,poll=0,pending=0,nextCheck=0,blank=0;
  bool shown=false,pressed=false,valid=false,wasOpen=false;
  wstring title,prior,active;
@@ -275,9 +277,25 @@ static void monitor(){
   bool wake=WaitForSingleObject(workEvent,wait)==WAIT_OBJECT_0;
   if(quit)break;
   auto now=GetTickCount64();HWND fg=GetForegroundWindow();
-  if(app&&!IsWindow(app)){app=nullptr;paused=false;fetch(nullptr,-1,nullptr,0);}
-  if(fg!=app&&fg&&isCodex(fg)){
-   app=fg;reader.header.reset();nextTitle=nextPlace=0;active.clear();valid=false;
+  DWORD currentPid=0;
+  if(app)GetWindowThreadProcessId(app,&currentPid);
+  bool lost=app&&(!currentPid||currentPid!=ownerPid);
+  bool resume=reconnect.exchange(false);
+  if(lost||resume){
+   if(shown)sendView({});
+   app=nullptr;ownerPid=0;paused=false;shown=valid=pressed=wasOpen=false;
+   nextPlace=nextTitle=expires=poll=pending=blank=0;
+   title.clear();prior.clear();active.clear();view={};
+   reader.header.reset();reader.rows.clear();reader.renew=0;
+   fetch(nullptr,-1,nullptr,0);
+  }
+  if(fg&&fg!=app&&isCodex(fg)){
+   DWORD pid=0;GetWindowThreadProcessId(fg,&pid);
+   if(pid!=ownerPid)paused=false;
+   if(shown)sendView({});
+   app=fg;ownerPid=pid;reader.header.reset();reader.rows.clear();reader.renew=0;
+   nextTitle=nextPlace=pending=expires=poll=0;
+   active.clear();title.clear();prior.clear();valid=shown=wasOpen=false;view={};
   }
   if(paused||!app||fg!=app){
    if(shown){sendView({});shown=false;}
@@ -313,7 +331,7 @@ static void monitor(){
     if(!valid||!EqualRect(&loc,&view.area))dirty=true;
     view.area=loc;valid=true;expires=now+2200;
    }else if(now>=expires)valid=false;
-   nextPlace=now+(valid?750:1150);
+   nextPlace=now+(valid?750:(title.empty()?1000:350));
   }
   if(!valid||active.empty()){
    if(shown&&(!valid||now-blank>1500)){sendView({});shown=false;}
@@ -342,7 +360,7 @@ extern "C" int RunPanel(Lookup fn,int showDashboard){
  }
  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
  GdiplusStartupInput input;ULONG_PTR token;GdiplusStartup(&token,&input,nullptr);
- WNDCLASS wc{};wc.hInstance=GetModuleHandle(nullptr);wc.lpfnWndProc=proc;wc.lpszClassName=cls;wc.hCursor=LoadCursor(nullptr,IDC_HAND);
+ WNDCLASS wc{};wc.style=CS_DBLCLKS;wc.hInstance=GetModuleHandle(nullptr);wc.lpfnWndProc=proc;wc.lpszClassName=cls;wc.hCursor=LoadCursor(nullptr,IDC_HAND);
  RegisterClass(&wc);
  const DWORD style=WS_EX_LAYERED|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_TOPMOST;
  dock=CreateWindowEx(style,cls,name,WS_POPUP,0,0,0,0,nullptr,nullptr,wc.hInstance,nullptr);
@@ -357,4 +375,3 @@ extern "C" int RunPanel(Lookup fn,int showDashboard){
  quit=true;SetEvent(workEvent);WaitForSingleObject(thread,2000);UnhookWinEvent(hook);
  DestroyWindow(card);DestroyWindow(dock);GdiplusShutdown(token);return 0;
 }
-

@@ -132,6 +132,30 @@ class Rollouts(unittest.TestCase):
                  direct(E,1,"c"),direct(E,1,"d"))
         self.check(self.run_cli(*DAY),4)
 
+    def test_child_metadata_cannot_overwrite_first_session(self):
+        self.log(meta("parent"), sample(B, 1, 100), sample(D, 2, 102))
+        self.log(meta("child"), meta("parent"), sample(C, 1, 3), sample(E, 2, 5))
+        self.check(self.run_cli(*DAY), 6)
+
+    def test_delayed_mirror_different_checkpoint(self):
+        self.log(direct(B, 3, "a", 100), sample("2026-12-29T16:01:00Z", 3, 99))
+        self.check(self.run_cli(*DAY), 3)
+
+    def test_full_match_does_not_cross_turns(self):
+        self.log(direct(B, 3, "a", 100, turn="one"), sample(C, 3, 103, turn="two"))
+        self.check(self.run_cli(*DAY), 6)
+
+    def test_child_inherited_checkpoint_is_not_new_usage(self):
+        child = event(A, "session_meta", id="child", parent_thread_id="parent")
+        self.log(child, meta("parent"), context("old"), sample(B, 50, 100),
+                 event(C, "event_msg", type="task_started", turn_id="new"),
+                 direct(D, 2, "own", 102, turn="new"))
+        self.check(self.run_cli(*DAY), 2)
+
+    def test_large_snapshot_jump_only_counts_known_last(self):
+        self.log(sample(B, 1, 100), sample(C, 2, 900000))
+        self.check(self.run_cli(*DAY), 3)
+
     def test_delayed_sample_only_charges_uncovered_part(self):
         self.log(sample(A,1,10),direct(B,2,"a"),sample("2026-12-29T16:02:00Z",3,15))
         self.check(self.run_cli(*DAY),5)
